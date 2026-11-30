@@ -59,7 +59,7 @@ Object.assign(CHAR_TO_CODE, { " ": { code: "Space" }, "-": { code: "Minus" }, "_
 
 // ---------------------------------------------------------------- game session
 class Game {
-  constructor() { this.chrome = null; this.ws = null; this.seq = 0; this.pend = new Map(); this.held = new Set(); this.staticSrv = null; this.booted = null; this.diag = []; }
+  constructor() { this.chrome = null; this.ws = null; this.seq = 0; this.pend = new Map(); this.held = new Set(); this.staticSrv = null; this.booted = null; this.diag = []; this.cursor = { x: 640, y: 400 }; this.lookSign = 1; }
   async send(method, params = {}, timeoutMs = 60000) {
     if (this.wedged) throw new Error("CDP session wedged (" + this.wedged + ") — nf_close and reboot");
     const i = ++this.seq;
@@ -167,7 +167,8 @@ class Game {
       let guide = null; try { guide = NF.guideCurrent(); } catch (e) {}
       return {
         stamp: (document.documentElement.outerHTML.match(/NF_SHIP_EE:\\d+/) || [null])[0],
-        realm: st.realm, pos, yaw: st.yaw, hp: st.hp, dead: !!st.dead,
+        realm: st.realm, pos, yaw: st.yaw, pitch: st.pitch, hp: st.hp, dead: !!st.dead,
+        weapon: st.weapon || null,
         splash: !!st.splash, introOpen: !!st.introOpen, scheme: st.scheme,
         eco, sand, scoreline: txt("scoreline"), questline: txt("questline"), objective: txt("objective"), toast: txt("comms"),
         authprompt: disp("authprompt"), authNote: txt("auth-note"),
@@ -179,6 +180,31 @@ class Game {
     })()`);
     s.diag = this.diag.slice(-5);
     return s;
+  }
+  async face(x, z, tol = 0.05) {
+    // The game turns at yaw -= movementX * 0.0023 * gravDir (game3.js).
+    // Closed loop on the measured yaw; if a move ever grows the error
+    // (gravDir flipped), the sign flips with it. Mouse path only.
+    const locked = await this.ev("!!document.pointerLockElement");
+    if (!locked) { await this.click(this.cursor.x, this.cursor.y); await sleep(300); }
+    let err = null, prevAbs = Infinity;
+    for (let i = 0; i < 30; i++) {
+      const s = await this.ev(`({p:NOVA_FOX3.foxPos(), yaw:NOVA_FOX3.state.yaw})`);
+      const dx = x - s.p.x, dz = z - s.p.z;
+      const want = Math.atan2(-dx, -dz);
+      err = want - s.yaw;
+      while (err > Math.PI) err -= 2 * Math.PI;
+      while (err < -Math.PI) err += 2 * Math.PI;
+      if (Math.abs(err) < tol) return { faced: true, yaw: s.yaw, want, err, pos: s.p };
+      if (Math.abs(err) > prevAbs + 0.01) this.lookSign = -this.lookSign;
+      prevAbs = Math.abs(err);
+      let px = Math.round((-err / 0.0023) * this.lookSign);
+      px = Math.max(-500, Math.min(500, px));
+      const steps = Math.max(1, Math.ceil(Math.abs(px) / 40));
+      for (let k = 0; k < steps; k++) { this.cursor.x += Math.round(px / steps); await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: this.cursor.x, y: this.cursor.y }); await sleep(20); }
+      await sleep(120);
+    }
+    return { faced: Math.abs(err) < tol, err, pos: (await this.state()).pos };
   }
   async moveTo(x, z, { timeoutMs = 90000, radius = 1.2, untilYBelow = null } = {}) {
     // The gamers' steering, verbatim in shape: decompose the target into
@@ -241,9 +267,12 @@ const TOOLS = [
   { name: "nf_click", description: "Real mouse click: at {x,y} viewport coordinates, or at the center of a CSS selector's element. The click a player would make — dialogs, board rows (realm rows open rifts), menu items.",
     schema: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, selector: { type: "string" } } },
     run: async (a) => { need(); let r; if (a.selector) r = await game.clickSelector(a.selector); else { await game.click(a.x, a.y); r = { x: a.x, y: a.y }; } await sleep(250); return { clicked: r, state: await game.state() }; } },
-  { name: "nf_look", description: "Look/turn by mouse movement (movementX/movementY through the real mouse path; clicks the canvas first if pointer capture is not held). Positive dx turns right, positive dy looks down.",
+  { name: "nf_look", description: "Look/turn by mouse movement through the real mouse path: the cursor position is moved in steps and the browser derives movementX/movementY from the deltas, exactly as a player's mouse does (the game turns at 0.0023 rad/px). Clicks the canvas first if pointer capture is not held. Positive dx turns right, positive dy looks down.",
     schema: { type: "object", properties: { dx: { type: "number" }, dy: { type: "number" } }, required: ["dx"] },
-    run: async (a) => { need(); const locked = await game.ev("!!document.pointerLockElement"); if (!locked) { await game.click(640, 400); await sleep(300); } const steps = Math.max(1, Math.round(Math.abs(a.dx) / 40)); for (let i = 0; i < steps; i++) { await game.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 640, y: 400, movementX: Math.round(a.dx / steps), movementY: Math.round((a.dy || 0) / steps) }); await sleep(30); } await sleep(200); return game.state(); } },
+    run: async (a) => { need(); const locked = await game.ev("!!document.pointerLockElement"); if (!locked) { await game.click(game.cursor.x, game.cursor.y); await sleep(300); } const steps = Math.max(1, Math.ceil(Math.max(Math.abs(a.dx), Math.abs(a.dy || 0)) / 40)); for (let i = 0; i < steps; i++) { game.cursor.x += Math.round(a.dx / steps); game.cursor.y += Math.round((a.dy || 0) / steps); await game.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: game.cursor.x, y: game.cursor.y }); await sleep(25); } await sleep(200); return game.state(); } },
+  { name: "nf_face", description: "Turn the view to face a world position (x, z): a closed loop over mouse-look — read yaw, move the mouse, re-read — until the view ray points at the target. This is how a player aims, and it matters: strikes only land on what the view ray crosses (strikeTarget in the game), and a monster must be seen to be struck. Returns the final yaw error.",
+    schema: { type: "object", properties: { x: { type: "number" }, z: { type: "number" } }, required: ["x", "z"] },
+    run: async (a) => { need(); return game.face(a.x, a.z); } },
   { name: "nf_move_to", description: "Walk to a world position (x, z) using the gamers' proven steering: arrow-key holds decomposed against yaw, jump when stuck. Stops on arrival (radius), on death, on the splash returning, or on timeout. untilYBelow: stop when the fox has fallen below this y (the shaft leg of Beat 1).",
     schema: { type: "object", properties: { x: { type: "number" }, z: { type: "number" }, timeoutMs: { type: "number" }, radius: { type: "number" }, untilYBelow: { type: "number" } }, required: ["x", "z"] },
     run: async (a) => { need(); return game.moveTo(a.x, a.z, { timeoutMs: a.timeoutMs || 90000, radius: a.radius || 1.2, untilYBelow: a.untilYBelow ?? null }); } },

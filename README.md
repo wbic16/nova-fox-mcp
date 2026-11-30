@@ -32,7 +32,7 @@ chromium), `NF_GAME_URL` (default boot target; default the live game,
 path to a build directory (served locally; `form: "lite"` opens the Lite
 loader, otherwise the Full monolith).
 
-## Tools (19)
+## Tools (20)
 
 | Tool | What it does |
 |---|---|
@@ -44,7 +44,8 @@ loader, otherwise the Full monolith).
 | `nf_hold` | Hold a set of keys for N ms (walking, charging a strike) |
 | `nf_type` | Type text as per-character real key events |
 | `nf_click` | Real mouse click at coordinates or a selector's center (dialogs, board realm rows) |
-| `nf_look` | Mouse-look via movementX/movementY |
+| `nf_look` | Mouse-look via real cursor deltas (the browser derives movementX/Y) |
+| `nf_face` | Turn the view to face a world position — closed-loop mouse aim; strikes only land on what the view ray crosses |
 | `nf_move_to` | Steered walking to (x, z) — the gamers' arrow-key steering, jump-when-stuck; `untilYBelow` for the shaft leg |
 | `nf_strike` | Strike with the live bound strike key (taps or charged holds) |
 | `nf_melt` | Sand Power melt (bound sandMelt key) + melt state |

@@ -114,7 +114,7 @@ async function sessionB() {
       if (m.hp < lastHp || (m.hurtSeq || 0) > lastHurt) combat.hurt = true;
       lastHp = m.hp; lastHurt = m.hurtSeq || 0;
       if (m.dist > 2.3) { await c.call("nf_move_to", { x: m.gx, z: m.gy, timeoutMs: 30000, radius: 1.6 }); combat.engaged = true; }
-      else { combat.engaged = true; await c.call("nf_strike", { times: 2 }); }
+      else { combat.engaged = true; const f = await c.call("nf_face", { x: m.gx + 0.5, z: m.gy + 0.5 }); if (!combat.faced) combat.faced = f.faced; await sleep(450); await c.call("nf_strike", { times: 2 }); }
       if (combat.hurt && m.hp <= 0) { combat.killed = true; break; }
     }
     st = await c.call("nf_state");
