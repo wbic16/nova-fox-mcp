@@ -169,6 +169,14 @@ class Game {
         `localStorage.setItem("nf.scheme", "wasd");`;
       await this.send("Page.addScriptToEvaluateOnNewDocument", { source: src });
     }
+    // Telemetry evidence class (EE 1655): seat sessions are play, so
+    // their emitter output carries the seat's class. The inkling
+    // driver sets NF_TELEM_CLASS=INKLING-PLAYED; Claude seats use
+    // the default. Stored raw — telemetry.js reads it raw.
+    const telemClass = process.env.NF_TELEM_CLASS || "CLAUDE-PLAYED";
+    await this.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `localStorage.setItem("nova-phox-telemetry-class", ${JSON.stringify(telemClass)});`,
+    });
     await this.send("Page.navigate", { url });
     let ok = false;
     for (let i = 0; i < 360; i++) { await sleep(500); try { if (await this.ev("!!(window.NOVA_FOX3 && NOVA_FOX3.foxPos)")) { ok = true; break; } } catch {} }
