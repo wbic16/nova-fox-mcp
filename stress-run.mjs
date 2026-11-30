@@ -170,7 +170,7 @@ for (const p of players) {
 
 // loads at rung end
 const nodeLoads = {};
-for (const [node, ip] of [...new Map(players.map((p) => [p.node, p.ip])).values()]) nodeLoads[node] = await loadOf(ip);
+{ const uniq = {}; for (const p of players) uniq[p.node] = p.ip; for (const [node, ip] of Object.entries(uniq)) nodeLoads[node] = await loadOf(ip); }
 
 // gateway log window
 let gwTail = "", gwErrorLines = 0, gwNonSqErrorLines = 0;
