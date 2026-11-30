@@ -3,6 +3,12 @@
 //
 // Will's direction (EE 1635): "make sure inklings and claudes can play the
 // game entirely via MCP."
+// v0.2.0 (EE 1642): multiplayer identity for concurrent-play stress —
+// nf_boot accepts mpName/mpToken (injected as the game's own localStorage
+// identity before navigation, the greeter-session pattern) and mpGateway
+// (an IP the page's hardcoded https://phext.tech backend is resolver-
+// mapped to, so a test gateway can stand in for production), and
+// nf_state carries the client's own mpState() roster read.
 //
 // Design rules (the falsifiable-loop standard):
 //  - Every ACTION goes through the game's real input path: CDP
@@ -121,7 +127,7 @@ class Game {
     });
     return new Promise((res) => this.staticSrv.listen(0, "127.0.0.1", () => res(this.staticSrv.address().port)));
   }
-  async boot(target, form) {
+  async boot(target, form, mp = {}) {
     if (this.chrome) throw new Error("already booted — nf_close first");
     let url = target || DEFAULT_URL;
     if (url.startsWith("/") && existsSync(url) && statSync(url).isDirectory()) {
@@ -130,11 +136,17 @@ class Game {
     }
     const port = 9300 + Math.floor(Math.random() * 600);
     const profile = mkdtempSync(join(tmpdir(), "nfmcp-"));
-    this.chrome = spawn(CHROME, ["--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
+    const chromeArgs = ["--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
       "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--autoplay-policy=no-user-gesture-required",
-      "--allow-file-access-from-files", "--window-size=1280,800",
-      `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank"],
-      { stdio: ["ignore", "ignore", "ignore"] });
+      "--allow-file-access-from-files", "--window-size=1280,800"];
+    if (mp.gateway) {
+      // The game's backend base is hardcoded to https://phext.tech;
+      // map that name to the test stand-in and let its self-signed
+      // cert through (the greeter-session pattern, EE 1635).
+      chromeArgs.push(`--host-resolver-rules=MAP phext.tech ${mp.gateway}`, "--ignore-certificate-errors");
+    }
+    chromeArgs.push(`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank");
+    this.chrome = spawn(CHROME, chromeArgs, { stdio: ["ignore", "ignore", "ignore"] });
     let tabs = null;
     for (let i = 0; i < 60; i++) { try { tabs = await (await fetch(`http://127.0.0.1:${port}/json`)).json(); break; } catch { await sleep(250); } }
     if (!tabs) throw new Error("chromium debugging endpoint never came up");
@@ -148,6 +160,15 @@ class Game {
       if (this.diag.length > 40) this.diag.shift();
     };
     await this.send("Runtime.enable"); await this.send("Page.enable");
+    if (mp.token) {
+      // Identity before any page script runs — the game's own
+      // localStorage keys, stored the way the game stores them
+      // (JSON-quoted), exactly as the greeter proof seeded them.
+      const src = `localStorage.setItem("nova-phox-token", ${JSON.stringify(JSON.stringify(mp.token))});` +
+        (mp.name ? `localStorage.setItem("nova-phox-name", ${JSON.stringify(JSON.stringify(mp.name))});` : "") +
+        `localStorage.setItem("nf.scheme", "wasd");`;
+      await this.send("Page.addScriptToEvaluateOnNewDocument", { source: src });
+    }
     await this.send("Page.navigate", { url });
     let ok = false;
     for (let i = 0; i < 360; i++) { await sleep(500); try { if (await this.ev("!!(window.NOVA_FOX3 && NOVA_FOX3.foxPos)")) { ok = true; break; } } catch {} }
@@ -176,6 +197,9 @@ class Game {
         rift: st.rift ? { x: st.rift.x, z: st.rift.z, feetY: st.rift.feetY } : null,
         portal: (() => { try { return NF.portalState(); } catch (e) { return null; } })(),
         guide, monsters: mons,
+        mp: (() => { try { const m = NF.mpState(); return { connected: m.connected, id: m.id, realm: m.realm,
+          remotes: m.remotes.map((r) => ({ id: r.id, name: r.name, p: r.p })),
+          house: m.house.length, pulsesSent: m.pulsesSent, lastHeal: m.lastHeal }; } catch (e) { return null; } })(),
       };
     })()`);
     s.diag = this.diag.slice(-5);
@@ -244,9 +268,9 @@ class Game {
 const game = new Game();
 const need = () => { if (!game.chrome) throw new Error("not booted — call nf_boot first"); };
 const TOOLS = [
-  { name: "nf_boot", description: "Launch the browser and enter Nova Fox. target: 'live' (default https://fox.phext.io/), an http(s) URL, a file:// URL, or an absolute path to a build directory (served locally; form 'lite' opens lite.html, otherwise index.html). Returns the opening state (build stamp, splash, Arrival position).",
-    schema: { type: "object", properties: { target: { type: "string" }, form: { type: "string", enum: ["full", "lite"] } } },
-    run: async (a) => game.boot(a.target === "live" ? DEFAULT_URL : a.target, a.form) },
+  { name: "nf_boot", description: "Launch the browser and enter Nova Fox. target: 'live' (default https://fox.phext.io/), an http(s) URL, a file:// URL, or an absolute path to a build directory (served locally; form 'lite' opens lite.html, otherwise index.html). Returns the opening state (build stamp, splash, Arrival position). Multiplayer: pass mpToken (+ mpName) to enter with that identity (seeded as the game's own localStorage identity before navigation), and mpGateway (an IP) to resolver-map the game's hardcoded phext.tech backend to a test stand-in fronting a local gateway.",
+    schema: { type: "object", properties: { target: { type: "string" }, form: { type: "string", enum: ["full", "lite"] }, mpName: { type: "string" }, mpToken: { type: "string" }, mpGateway: { type: "string" } } },
+    run: async (a) => game.boot(a.target === "live" ? DEFAULT_URL : a.target, a.form, { name: a.mpName, token: a.mpToken, gateway: a.mpGateway }) },
   { name: "nf_state", description: "Read the game state through its own exposed surface (NOVA_FOX3): realm, position, yaw, hp, dead, eco (tokens/credits/score), sand skill, score/quest/objective lines, toast, sign-in card state, board open, standing rift, last portal crossing, guide step, and the nearest monsters (id, kind, hp, grid position, distance).",
     schema: { type: "object", properties: {} }, run: async () => { need(); return game.state(); } },
   { name: "nf_signin", description: "Use the splash sign-in card the way a player does: click the code field (#auth-code), type the key as real key events, click the card's submit button (#btn-auth-code). Returns the card's answer note and state. On builds where the game itself dismisses the card on any click (the F-GAME-98 defect, unfixed in EE 1630), the click will dismiss it — that is the game's behaviour, faithfully reported in the returned state.",
@@ -312,7 +336,7 @@ async function handle(msg) {
   const fail = (code, message) => (isNotif ? null : { jsonrpc: "2.0", id, error: { code, message } });
   try {
     switch (method) {
-      case "initialize": return reply({ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "nova-fox-mcp", version: "0.1.0" } });
+      case "initialize": return reply({ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "nova-fox-mcp", version: "0.2.0" } });
       case "ping": return reply({});
       case "tools/list": return reply({ tools: TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.schema })) });
       case "tools/call": {
