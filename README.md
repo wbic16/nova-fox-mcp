@@ -32,7 +32,7 @@ chromium), `NF_GAME_URL` (default boot target; default the live game,
 path to a build directory (served locally; `form: "lite"` opens the Lite
 loader, otherwise the Full monolith).
 
-## Tools (20)
+## Tools (21)
 
 | Tool | What it does |
 |---|---|
@@ -53,6 +53,7 @@ loader, otherwise the Full monolith).
 | `nf_menu` | Open/close the Esc menu and read it (settings, Hardcore door) |
 | `nf_tune` | Play a portal code as instrument notes through the real key path (168 → the Workshop; 1-4-9 → the bridge) |
 | `nf_cross` | Walk into the standing rift; reports realm before/after |
+| `nf_audio_state` | Audio state read from the game itself: `sfxStats()`, `audioState()`, `musicState()`, `battleState()` verbatim; a missing handle reads as null |
 | `nf_bindings` | The live key bindings, read from the game itself |
 | `nf_screenshot` | PNG of the current frame, saved on the server host |
 | `nf_close` | Release keys, close the browser |
