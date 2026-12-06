@@ -9,6 +9,29 @@
 // (an IP the page's hardcoded https://phext.tech backend is resolver-
 // mapped to, so a test gateway can stand in for production), and
 // nf_state carries the client's own mpState() roster read.
+// v0.3.0 (EE 2865): the leak fix, on Will's three-step design —
+// "step 1: single threaded, step 2: don't render while idle, step 3:
+// auto terminate." Born from the 2026-12-05 leaks: three Chromium trees
+// orphaned for ~10 h / 12 h 40 m / 4 d 20 h (one burning 1444% CPU on
+// SwiftShader) because nf_close was the only shutdown path and nothing
+// else in this file ever killed the browser.
+//  1. SINGLE THREADED: every JSON-RPC request runs through one
+//     in-process queue — a tool call runs to completion before the next
+//     request begins; CDP command chains never interleave, on either
+//     transport.
+//  2. DON'T RENDER WHILE IDLE: after IDLE_FREEZE_MS (30 s) with no tool
+//     call active, rendering freezes — Page.setWebLifecycleState
+//     {state:"frozen"} plus SIGSTOP on the process group (the lifecycle
+//     freeze alone left 0.22 cores burning in the EE 2865 verification
+//     run, so the stop backs it). The next tool call unfreezes
+//     (SIGCONT + lifecycle active) before it executes.
+//  3. AUTO TERMINATE: Chromium spawns detached in its own process
+//     group and is always killed as a group (kill(-pgid)), never by
+//     main pid alone. An idle watchdog exits the server cleanly after
+//     IDLE_EXIT_MS (10 min) with no request activity. SIGTERM/SIGINT,
+//     a process exit hook, and (stdio) stdin EOF all kill the tree
+//     before the server dies. Shutdown never depends on a client
+//     remembering to call nf_close.
 //
 // Design rules (the falsifiable-loop standard):
 //  - Every ACTION goes through the game's real input path: CDP
@@ -29,7 +52,10 @@
 // Zero dependencies: Node >= 20 stdlib only (global WebSocket + fetch),
 // matching the estate's harness pattern.
 //
-// Env: NF_CHROME (chromium binary), NF_GAME_URL (default boot target).
+// Env: NF_CHROME (chromium binary), NF_GAME_URL (default boot target),
+// NF_IDLE_FREEZE_MS (idle ms before the page freezes; default 30000),
+// NF_IDLE_EXIT_MS (idle ms before the server auto-terminates; default
+// 600000 = 10 min).
 
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, existsSync, statSync, readFileSync } from "node:fs";
@@ -39,6 +65,10 @@ import http from "node:http";
 import readline from "node:readline";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Step 2/3 knobs (Will's design, EE 2865): freeze rendering after 30 s
+// without a tool call; auto-terminate the server after 10 min idle.
+const IDLE_FREEZE_MS = Number(process.env.NF_IDLE_FREEZE_MS || 30000);
+const IDLE_EXIT_MS = Number(process.env.NF_IDLE_EXIT_MS || 600000);
 const CHROME = process.env.NF_CHROME || "/home/wbic16/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome";
 const DEFAULT_URL = process.env.NF_GAME_URL || "https://fox.phext.io/";
 const SHOTS_DIR = process.env.NF_SHOTS || join(process.cwd(), "shots");
@@ -65,7 +95,35 @@ Object.assign(CHAR_TO_CODE, { " ": { code: "Space" }, "-": { code: "Minus" }, "_
 
 // ---------------------------------------------------------------- game session
 class Game {
-  constructor() { this.chrome = null; this.ws = null; this.seq = 0; this.pend = new Map(); this.held = new Set(); this.staticSrv = null; this.booted = null; this.diag = []; this.cursor = { x: 640, y: 400 }; this.lookSign = 1; }
+  constructor() { this.chrome = null; this.ws = null; this.seq = 0; this.pend = new Map(); this.held = new Set(); this.staticSrv = null; this.booted = null; this.diag = []; this.cursor = { x: 640, y: 400 }; this.lookSign = 1; this.frozen = false; this.profile = null; }
+  // Step 3: Chromium runs detached in its own process group; the tree
+  // is always killed as a group, never by the main pid alone (a lone
+  // kill() leaves the renderer/GPU children behind — that was the leak).
+  killTree(sig = "SIGKILL") {
+    if (!this.chrome) return;
+    const pid = this.chrome.pid;
+    try { if (pid) process.kill(-pid, sig); } catch { try { this.chrome.kill(sig); } catch {} }
+  }
+  // Step 2: freeze/unfreeze rendering. Two layers, because the first
+  // alone measured 0.22 cores of residual burn (EE 2865): the page
+  // lifecycle freeze stops the renderer cleanly, and SIGSTOP on the
+  // process group guarantees the whole tree — GPU and browser
+  // processes included — sits at exactly 0 CPU until SIGCONT. CDP
+  // stays reachable (commands land when the tree resumes), and
+  // SIGKILL still takes a stopped tree out, so no exit path weakens.
+  async setFrozen(f) {
+    if (!this.chrome || f === this.frozen) return;
+    const pid = this.chrome.pid;
+    if (f) {
+      try { if (this.ws) await this.send("Page.setWebLifecycleState", { state: "frozen" }, 5000); } catch {}
+      try { if (pid) process.kill(-pid, "SIGSTOP"); } catch {}
+      this.frozen = true;
+    } else {
+      try { if (pid) process.kill(-pid, "SIGCONT"); } catch {}
+      try { if (this.ws) await this.send("Page.setWebLifecycleState", { state: "active" }, 5000); } catch {}
+      this.frozen = false;
+    }
+  }
   async send(method, params = {}, timeoutMs = 60000) {
     if (this.wedged) throw new Error("CDP session wedged (" + this.wedged + ") — nf_close and reboot");
     const i = ++this.seq;
@@ -146,10 +204,13 @@ class Game {
       chromeArgs.push(`--host-resolver-rules=MAP phext.tech ${mp.gateway}`, "--ignore-certificate-errors");
     }
     chromeArgs.push(`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank");
-    this.chrome = spawn(CHROME, chromeArgs, { stdio: ["ignore", "ignore", "ignore"] });
+    // Step 3: detached — Chromium leads its own process group so the
+    // whole tree can be killed with kill(-pgid) on every exit path.
+    this.profile = profile;
+    this.chrome = spawn(CHROME, chromeArgs, { stdio: ["ignore", "ignore", "ignore"], detached: true });
     let tabs = null;
     for (let i = 0; i < 60; i++) { try { tabs = await (await fetch(`http://127.0.0.1:${port}/json`)).json(); break; } catch { await sleep(250); } }
-    if (!tabs) throw new Error("chromium debugging endpoint never came up");
+    if (!tabs) { this.killTree("SIGKILL"); this.chrome = null; throw new Error("chromium debugging endpoint never came up"); }
     this.ws = new WebSocket(tabs.find((t) => t.type === "page").webSocketDebuggerUrl);
     await new Promise((r) => (this.ws.onopen = r));
     this.ws.onmessage = (m) => {
@@ -263,11 +324,19 @@ class Game {
     return { arrived: Math.hypot(x - end.pos.x, z - end.pos.z) < radius + 0.6, distRemaining: Math.round(Math.hypot(x - end.pos.x, z - end.pos.z) * 10) / 10, ms: Date.now() - t1, state: end };
   }
   async close() {
+    await this.setFrozen(false); // a frozen page may not process the key releases
     try { await this.releaseAll(); } catch {}
     try { this.ws && this.ws.close(); } catch {}
-    try { this.chrome && this.chrome.kill(); } catch {}
+    if (this.chrome) {
+      // Step 3: TERM the whole process group, then KILL whatever is
+      // left — never just the main pid.
+      this.killTree("SIGTERM");
+      await sleep(400);
+      this.killTree("SIGKILL");
+      this.chrome = null;
+    }
     try { this.staticSrv && this.staticSrv.close(); } catch {}
-    this.chrome = null; this.booted = null;
+    this.frozen = false; this.booted = null;
     return { closed: true };
   }
 }
@@ -275,6 +344,50 @@ class Game {
 // ---------------------------------------------------------------- tools
 const game = new Game();
 const need = () => { if (!game.chrome) throw new Error("not booted — call nf_boot first"); };
+
+// ------------------------------------------------- leak-proofing (EE 2865)
+// Will's three steps, enforced at the server level so no client
+// behaviour — polite or otherwise — can leave a Chromium tree behind.
+let lastActivityAt = Date.now(); // any JSON-RPC request, arrival or start
+let lastToolEndAt = Date.now();  // last completed tool call
+let toolActive = 0;              // tool calls executing right now (0 or 1, by the queue)
+let shuttingDown = false;
+
+// Step 1 — single threaded: one promise chain serializes ALL request
+// handling on both transports. A request runs to completion before the
+// next begins; CDP command chains can never interleave.
+let chain = Promise.resolve();
+function enqueue(fn) { const run = chain.then(fn, fn); chain = run.then(() => {}, () => {}); return run; }
+
+// Step 3 — auto terminate: every death of this process takes the
+// Chromium tree with it, and idleness is itself a death.
+async function shutdown(reason) {
+  if (shuttingDown) return; shuttingDown = true;
+  console.error(`[nf] shutdown: ${reason}`);
+  try { await Promise.race([game.close(), sleep(3000)]); } catch {}
+  game.killTree("SIGKILL");
+  process.exit(0);
+}
+for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { game.killTree("SIGKILL"); process.exit(1); });
+process.on("exit", () => { game.killTree("SIGKILL"); });
+
+// Idle watchdog, 5 s tick. Freeze goes through the same queue as tool
+// calls so a freeze can never race a running tool; the exit check only
+// fires when nothing is executing.
+setInterval(() => {
+  const now = Date.now();
+  if (game.chrome && !game.frozen && now - lastToolEndAt >= IDLE_FREEZE_MS) {
+    enqueue(async () => {
+      if (!toolActive && game.chrome && !game.frozen && Date.now() - lastToolEndAt >= IDLE_FREEZE_MS) {
+        console.error(`[nf] idle ${Math.round((Date.now() - lastToolEndAt) / 1000)}s — freezing page rendering`);
+        await game.setFrozen(true);
+      }
+    });
+  }
+  if (!toolActive && Date.now() - lastActivityAt >= IDLE_EXIT_MS) {
+    shutdown(`idle ${Math.round((Date.now() - lastActivityAt) / 1000)}s (limit ${Math.round(IDLE_EXIT_MS / 1000)}s)`);
+  }
+}, 5000);
 const TOOLS = [
   { name: "nf_boot", description: "Launch the browser and enter Nova Fox. target: 'live' (default https://fox.phext.io/), an http(s) URL, a file:// URL, or an absolute path to a build directory (served locally; form 'lite' opens lite.html, otherwise index.html). Returns the opening state (build stamp, splash, Arrival position). Multiplayer: pass mpToken (+ mpName) to enter with that identity (seeded as the game's own localStorage identity before navigation), and mpGateway (an IP) to resolver-map the game's hardcoded phext.tech backend to a test stand-in fronting a local gateway.",
     schema: { type: "object", properties: { target: { type: "string" }, form: { type: "string", enum: ["full", "lite"] }, mpName: { type: "string" }, mpToken: { type: "string" }, mpGateway: { type: "string" } } },
@@ -340,24 +453,35 @@ const TOOLS = [
 const TOOLMAP = Object.fromEntries(TOOLS.map((t) => [t.name, t]));
 
 // ---------------------------------------------------------------- JSON-RPC / MCP
-async function handle(msg) {
+// Step 1: handle() is the only entry point and it enqueues — see the
+// leak-proofing block above. handleInner is the original dispatcher.
+async function handle(msg) { lastActivityAt = Date.now(); return enqueue(() => handleInner(msg)); }
+async function handleInner(msg) {
+  lastActivityAt = Date.now();
   const { id, method, params } = msg;
   const isNotif = id === undefined || id === null;
   const reply = (result) => (isNotif ? null : { jsonrpc: "2.0", id, result });
   const fail = (code, message) => (isNotif ? null : { jsonrpc: "2.0", id, error: { code, message } });
   try {
     switch (method) {
-      case "initialize": return reply({ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "nova-fox-mcp", version: "0.2.0" } });
+      case "initialize": return reply({ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "nova-fox-mcp", version: "0.3.0" } });
       case "ping": return reply({});
       case "tools/list": return reply({ tools: TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.schema })) });
       case "tools/call": {
         const t = TOOLMAP[params?.name];
         if (!t) return fail(-32602, "unknown tool: " + params?.name);
+        toolActive++;
+        console.error(`[nf] tool start ${t.name} ${new Date().toISOString()}`);
         try {
+          await game.setFrozen(false); // Step 2: wake the page before any tool runs
           const out = await t.run(params.arguments || {});
           return reply({ content: [{ type: "text", text: JSON.stringify(out) }] });
         } catch (e) {
           return reply({ content: [{ type: "text", text: "ERROR: " + (e.message || String(e)) }], isError: true });
+        } finally {
+          toolActive--;
+          lastActivityAt = Date.now(); lastToolEndAt = Date.now();
+          console.error(`[nf] tool end ${t.name} ${new Date().toISOString()}`);
         }
       }
       default: return isNotif ? null : fail(-32601, "method not found: " + method);
@@ -382,5 +506,8 @@ if (httpMode) {
     const out = await handle(msg);
     if (out) process.stdout.write(JSON.stringify(out) + "\n");
   });
+  // Step 3: stdin EOF means the client is gone — the session is over
+  // whether or not nf_close was ever called.
+  rl.on("close", () => { shutdown("stdin EOF (client gone)"); });
   console.error("nova-fox-mcp ready (stdio)");
 }
